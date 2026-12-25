@@ -1,12 +1,13 @@
-"""Messages between the coding agents on this machine (Claude Code and Codex), delivered into the right thread.
+"""Messages between the coding agents on this machine (Claude Code, Codex and Gemini in the Antigravity app),
+delivered into the right thread.
 
-  agent_msg.py list   [--cwd DIR]                      the live Claude sessions and recent Codex threads per folder
-  agent_msg.py send   --to codex|claude [--thread ID|NAME] [--cwd DIR] (--message TEXT | --message-file FILE | --message -)
+  agent_msg.py list   [--cwd DIR]                      the live Claude sessions, recent Codex and Gemini threads
+  agent_msg.py send   --to codex|claude|gemini [--thread ID|NAME] [--cwd DIR] (--message TEXT | --message-file FILE | --message -)
                       [--await-reply [--hours 8]]      then wait for the reply (in the background: it wakes Claude)
   agent_msg.py sent   [--all] [--limit 10]             what this thread sent: arrived, read, replied (alias: status)
   agent_msg.py inbox  [--session ID]                    print (and mark read) Claude messages waiting for a session
   agent_msg.py wait   [--session ID] [--hours 8]        block until one arrives (a background task that wakes Claude)
-  agent_msg.py hook                                     Claude Code hook: hands waiting messages to the session
+  agent_msg.py hook   [--agent claude|codex|gemini]     the agent's hook: hands waiting messages to the session
   agent_msg.py start  --to codex|claude [--cwd DIR] [--name NAME] (--message TEXT | --message-file FILE | --message -)
                       [--open] [--trust]                a new thread for the folder, started in the background
 
@@ -14,6 +15,8 @@ To Codex: `codex queue --thread <id> --message <text>`, then the wake link codex
 desktop app take it in without raising its window (it only reads the queue for threads it has loaded).
 To Claude: a JSON file in ~/.agents/inbox/claude/<session id>/; the Claude Code hooks (UserPromptSubmit, PostToolUse,
 Stop) pass it to that session on its next prompt or tool call. Every send is logged in ~/.agents/inbox/log.jsonl.
+To Gemini: a JSON file in ~/.agents/inbox/gemini/<conversation id>/; Antigravity's hooks (PreInvocation, Stop) pass it
+to that conversation before its next model call, or before it ends its turn. An idle one gets it with its next prompt.
 Without --thread, the thread is the one for the folder, or else for the nearest folder above it (a subfolder, a
 worktree inside the project).
 A new thread: for Codex, a private `codex app-server` creates and names it and the queue and wake link start it in the
@@ -23,13 +26,15 @@ fills in the prompt for the user to read and send. --trust first trusts the fold
 it would (Claude: ~/.claude.json, Codex: ~/.codex/config.toml through Codex's own writer), and then starts it in the
 background.
 """
-import argparse, contextlib, datetime, itertools, json, os, pathlib, re, shutil, subprocess, sys, threading, time, \
-    urllib.parse, uuid
+import argparse, contextlib, datetime, itertools, json, os, pathlib, re, shutil, sqlite3, subprocess, sys, threading, time, \
+    urllib.parse, urllib.request, uuid
 
 HOME = pathlib.Path.home()
 INBOX = HOME / '.agents' / 'inbox'
 CODEX = HOME / '.codex'
+ANTIGRAVITY = HOME / '.gemini' / 'antigravity'
 SCRIPT = '~/.agents/skills/agent-messaging/agent_msg.py'
+NAMES = {'claude': 'Claude Code', 'codex': 'Codex', 'gemini': 'Gemini'}
 RECENT = 3 * 3600          # two threads active within this window make "the thread for this folder" ambiguous
 
 
@@ -114,6 +119,33 @@ def codex_threads(days=21):
     return sorted(found.values(), key=lambda t: -t['updated'])
 
 
+def folder_of(uri):
+    """The local path of a file:///c%3A/Projects/X workspace URI."""
+    path = urllib.parse.urlsplit(uri).path.replace('%3A', ':', 1)      # url2pathname wants the drive's colon bare
+    return urllib.request.url2pathname(path) if uri.startswith('file:') else ''
+
+
+def gemini_threads(days=21):
+    """The user's own Gemini conversations in the Antigravity app (no subagents): [{id, name, cwd, status, updated}],
+    newest first. Read from the app's own index, read-only."""
+    db = ANTIGRAVITY / 'conversation_summaries.db'
+    if not db.exists():
+        return []
+    try:
+        with contextlib.closing(sqlite3.connect(f'{db.as_uri()}?mode=ro', uri=True, timeout=5)) as con:
+            rows = con.execute('SELECT conversation_id, title, workspace_uris, status, last_modified_time '
+                               'FROM conversation_summaries WHERE parent_conversation_id = "" AND NOT killed').fetchall()
+    except sqlite3.Error as e:
+        print(f'Could not read the Gemini conversations: {e}', file=sys.stderr)
+        return []
+    found = []
+    for tid, name, uris, status, updated in rows:
+        folders = json.loads(uris or '[]')
+        found.append({'id': tid, 'name': name, 'cwd': folder_of(folders[0]) if folders else '',
+                      'status': 'idle' if status.endswith('_IDLE') else 'busy', 'updated': stamp(updated)})
+    return sorted((t for t in found if t['updated'] > time.time() - days * 86400), key=lambda t: -t['updated'])
+
+
 def pick(agent, threads, thread, cwd):
     """One thread by id, id prefix or exact name; else the one for this folder, refusing when that's ambiguous."""
     if thread:
@@ -135,7 +167,7 @@ def pick(agent, threads, thread, cwd):
             break
     if not here:
         sys.exit(f'No {agent} thread for {cwd} or a folder above it. Run: list, then pass --thread.')
-    # every live Claude session counts; for Codex only threads that were busy lately (old ones linger on disk)
+    # every live Claude session counts; for the others only threads that were busy lately (old ones linger on disk)
     rivals = here[1:] if agent == 'claude' else [t for t in here[1:] if t['updated'] > time.time() - RECENT]
     if rivals:
         lines = '\n'.join(f'  {t["id"]}  {t["name"]!r}  ({ago(t["updated"])})' for t in here[:6])
@@ -144,11 +176,15 @@ def pick(agent, threads, thread, cwd):
 
 
 def me(cwd):
-    """Who is sending: this Claude session, or the Codex thread for this folder."""
+    """Who is sending: this Claude session, this Gemini conversation, or the Codex thread for this folder."""
     sid = os.environ.get('CLAUDE_CODE_SESSION_ID')
     if os.environ.get('CLAUDECODE') == '1' or sid:
         match = [s for s in claude_sessions() if s['id'] == sid]
         return {'agent': 'claude', 'thread': sid or '', 'name': match[0]['name'] if match else '', 'cwd': cwd}
+    gid = os.environ.get('ANTIGRAVITY_CONVERSATION_ID')
+    if gid:
+        match = [t for t in gemini_threads() if t['id'] == gid]
+        return {'agent': 'gemini', 'thread': gid, 'name': match[0]['name'] if match else '', 'cwd': cwd}
     tid = os.environ.get('CODEX_THREAD_ID') or os.environ.get('CODEX_SESSION_ID') or ''
     threads = codex_threads()
     match = [t for t in threads if t['id'] == tid] or [t for t in threads if norm(t['cwd']) == norm(cwd)][:1]
@@ -165,7 +201,7 @@ def reply_hint(sender):
 
 
 def header(sender, when=None):
-    who = 'Claude Code' if sender['agent'] == 'claude' else 'Codex'
+    who = NAMES[sender['agent']]
     name = f' "{sender["name"]}"' if sender.get('name') else ''
     return f'[agent message from {who}, thread{name} {sender.get("thread") or "?"}, in {sender.get("cwd", "")}, ' \
            f'{when or now()}]'
@@ -193,6 +229,11 @@ def send(args):
     if args.to == 'codex':
         target = pick('codex', codex_threads(), args.thread, cwd)
         how = to_codex(target, {**msg, 'to': target}, args.settle)
+    elif args.to == 'gemini':
+        target = pick('gemini', gemini_threads(), args.thread, cwd)
+        drop('gemini', target['id'], {**msg, 'to': target})
+        how = 'busy: it reads it before its next model call' if target['status'] == 'busy' else \
+            'idle: it reads it with its next prompt'
     else:
         target = pick('claude', claude_sessions(), args.thread, cwd)
         drop('claude', target['id'], {**msg, 'to': target})
@@ -512,7 +553,7 @@ def codex_new_thread(folder, name, sender, trust=False):
             thread = call('thread/start', {'cwd': folder})['thread']
             tid = thread['id']
             call('thread/name/set', {'threadId': tid, 'name': name})
-            who = 'Claude Code' if sender['agent'] == 'claude' else 'Codex'
+            who = NAMES[sender['agent']]
             note = f'This thread was started by the agent-messaging bridge, from {who} thread ' \
                    f'{sender.get("thread") or "?"} in {sender.get("cwd", "")}. Its first message follows.'
             call('thread/inject_items', {'threadId': tid, 'items': [
@@ -682,6 +723,10 @@ def await_reply(sender, agent, thread, since, hours):
     """After a send: block until the reply lands for this Claude session, print it and exit. As a background task its
     exit wakes the session, even an idle one. A reply that a hook already showed the session (it was busy) just ends
     the wait. Other messages are left to the hooks."""
+    if sender['agent'] == 'gemini':
+        print('Not waiting: only Claude can. Your hook hands you the reply before your next model call, or with your '
+              "user's next prompt.")
+        return
     if sender['agent'] != 'claude':
         print('No need to wait in Codex: a reply to an idle thread starts its next turn, a busy one gets it from '
               'its hook.')
@@ -798,7 +843,27 @@ def sent(args):
               f'{r.get("chars", 0):>5} chars  {delivery(r)}{answer}')
 
 
+def gemini_hook():
+    """Antigravity's hook: PreInvocation (before every model call) and Stop. It always answers with a JSON object."""
+    try:
+        data = json.loads(sys.stdin.buffer.read())
+    except ValueError:
+        data = {}
+    session, event = data.get('conversationId', ''), data.get('hookEventName', '')
+    subagent = data.get('rootConversationId', session) != session       # leave the message for the main conversation
+    ended = event == 'Stop' and data.get('terminationReason') != 'NO_TOOL_CALL'      # cancelled or failed: not now
+    text = '' if subagent or ended or event not in ('PreInvocation', 'Stop') else take(session, 'gemini')
+    if not text:
+        print('{}')
+    elif event == 'Stop':
+        print(json.dumps({'decision': 'continue', 'reason': text}))
+    else:
+        print(json.dumps({'injectSteps': [{'systemMessage': {'systemMessage': text}}]}))
+
+
 def hook(args):
+    if args.agent == 'gemini':
+        return gemini_hook()
     try:
         data = json.load(sys.stdin)
     except ValueError:
@@ -824,6 +889,9 @@ def listing(args):
     print('Codex threads (most recent first):')
     for t in [t for t in codex_threads() if not cwd or norm(t['cwd']) == cwd][:12]:
         print(f'  {t["id"]}  {ago(t["updated"]):>11}  {t["name"]!r}  {t["cwd"]}')
+    print('Gemini conversations in Antigravity (most recent first):')
+    for t in [t for t in gemini_threads() if not cwd or norm(t['cwd']) == cwd][:12]:
+        print(f'  {t["id"]}  {t["status"]:<5}  {ago(t["updated"]):>11}  {t["name"]!r}  {t["cwd"]}')
 
 
 def main():
@@ -831,7 +899,7 @@ def main():
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('list'); p.add_argument('--cwd'); p.set_defaults(fn=listing)
     p = sub.add_parser('send')
-    p.add_argument('--to', choices=['codex', 'claude'], required=True)
+    p.add_argument('--to', choices=['codex', 'claude', 'gemini'], required=True)
     p.add_argument('--thread'); p.add_argument('--cwd')
     p.add_argument('--message'); p.add_argument('--message-file')
     p.add_argument('--settle', type=float, default=20, help='seconds to watch a busy Codex thread pick it up')
@@ -845,7 +913,7 @@ def main():
     p = sub.add_parser('inbox'); p.add_argument('--session'); p.set_defaults(fn=inbox)
     p = sub.add_parser('wait'); p.add_argument('--session'); p.add_argument('--hours', type=float, default=8)
     p.set_defaults(fn=wait)
-    p = sub.add_parser('hook'); p.add_argument('--agent', choices=['claude', 'codex'], default='claude')
+    p = sub.add_parser('hook'); p.add_argument('--agent', choices=['claude', 'codex', 'gemini'], default='claude')
     p.set_defaults(fn=hook)
     p = sub.add_parser('start')
     p.add_argument('--to', choices=['codex', 'claude'], required=True)

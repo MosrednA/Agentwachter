@@ -14,7 +14,7 @@ Agentwachter is a personal toolkit in three parts:
 
 | | |
 |---|---|
-| **The bridge** | The two agents message each other and start threads for each other, without anyone copying text between windows. |
+| **The bridge** | The two agents message each other and start threads for each other, without anyone copying text between windows. Gemini in Google's Antigravity app can join the conversation. |
 | **The watcher** | It reads the files Claude Code and Codex already write, and works out what each session is doing. Watching costs no turns and no usage limit. |
 | **The tray** | One look at the taskbar shows who's working, who's waiting for you, and who's going in circles. |
 
@@ -45,7 +45,7 @@ The **overview** page (*overview ↗* in the flyout) shows the same sessions wit
 
 | Folder | What it is | How it runs |
 |---|---|---|
-| [`bridge/`](bridge/) | The **agent-messaging** skill: `agent_msg.py` (Python 3, stdlib only) and its `SKILL.md`. | Both agents load it as a skill and call the script. Hooks in Claude Code and Codex deliver messages. |
+| [`bridge/`](bridge/) | The **agent-messaging** skill: `agent_msg.py` (Python 3, stdlib only) and its `SKILL.md`. | Both agents load it as a skill and call the script. Hooks in Claude Code, Codex and Antigravity deliver messages. |
 | [`watcher/`](watcher/) | `agentwachter.mjs`, which reads the session files and works out a state per session, plus the two tool icons in `icons/`. | Node 24, no dependencies. It serves JSON and a page on `127.0.0.1:17321`, and the tray starts it. |
 | [`tray/`](tray/) | The **Agentwachter** tray app: WinForms on .NET 10, no dependencies. | A startup app. It starts and stops the watcher itself. |
 
@@ -79,6 +79,23 @@ Then add the hooks: one entry per event under `UserPromptSubmit`, `PostToolUse` 
     "commandWindows": "python C:\\Users\\<you>\\.agents\\skills\\agent-messaging\\agent_msg.py hook --agent codex" }
   ```
 
+- **`~/.gemini/config/hooks.json`** (optional, for Gemini in the Antigravity app; put your user name in place of `<you>`):
+
+  ```json
+  { "agent-messaging": {
+      "PreInvocation": [{ "type": "command", "timeout": 10,
+        "command": "python C:\\Users\\<you>\\.agents\\skills\\agent-messaging\\agent_msg.py hook --agent gemini" }],
+      "Stop": [{ "type": "command", "timeout": 10,
+        "command": "python C:\\Users\\<you>\\.agents\\skills\\agent-messaging\\agent_msg.py hook --agent gemini" }] } }
+  ```
+
+  Gemini finds the skill through one more junction:
+
+  ```bat
+  mkdir "%USERPROFILE%\.gemini\config\skills" 2>nul
+  mklink /J "%USERPROFILE%\.gemini\config\skills\agent-messaging" "%USERPROFILE%\.agents\skills\agent-messaging"
+  ```
+
 Codex asks once to trust the new hook. After that, nothing needs starting: the bridge is just there.
 
 **2. The tray.**
@@ -96,8 +113,8 @@ You don't run it yourself. Tell an agent "ask Codex to…", "let Claude know…"
 
 | Command | What it does |
 |---|---|
-| `list [--cwd DIR]` | The live Claude Code sessions and recent Codex threads, per folder. |
-| `send --to codex\|claude [--thread ID] (--message … \| --message-file F \| --message -) [--await-reply]` | Puts a message straight into the thread that's working in that folder, with a header saying who sent it and a ready-made reply command. |
+| `list [--cwd DIR]` | The live Claude Code sessions, recent Codex threads and recent Gemini conversations, per folder. |
+| `send --to codex\|claude\|gemini [--thread ID] (--message … \| --message-file F \| --message -) [--await-reply]` | Puts a message straight into the thread that's working in that folder, with a header saying who sent it and a ready-made reply command. |
 | `start --to codex\|claude --cwd DIR --message … [--name N] [--open] [--trust]` | Starts a **new** thread in the background, with that message as its first prompt. `--trust` first trusts a new folder in that app, the way its Trust button does. |
 | `sent [--all]` | What this thread sent, and whether each message is waiting, read, queued or replied to. |
 | `inbox`, `wait` | Read Claude's waiting messages by hand, or block until one arrives. As a background task, `wait` wakes an idle session. |
@@ -107,6 +124,7 @@ How delivery works:
 
 - **Into a Codex thread:** an idle thread gets `codex queue`, then the wake link `codex://threads/wake/<id>`. The desktop app only reads the queue for threads it has loaded, and the link loads the thread without raising the window. A busy thread gets the message from its hook at its next tool call.
 - **Into a Claude session:** a JSON file in `~/.agents/inbox/claude/<session>/`. The hooks hand it over at the next prompt or tool call, or before the session stops.
+- **Into a Gemini conversation:** a JSON file in `~/.agents/inbox/gemini/<conversation>/`. Antigravity's hooks hand it over before the next model call, or before the turn ends. An idle conversation isn't woken: it gets the message with your next prompt. The conversations come from the app's own index (`~/.gemini/antigravity/conversation_summaries.db`), opened read-only.
 - **A new Codex thread:** a private `codex app-server` creates the thread, names it, and adds a note on where it came from. The queue and wake link then start it in the desktop app.
 - **A new Claude session:** `claude --bg` starts it in the background. Follow it with `claude attach <id>`.
 - **When `start` falls back:** for a folder that isn't a Codex project yet, or that Claude Code doesn't trust yet, it opens the app's new-thread deep link instead. The prompt is filled in there, and you confirm the folder and press send.

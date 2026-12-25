@@ -1,12 +1,13 @@
 ---
 name: agent-messaging
-description: Send a message straight into another coding agent's thread on this machine (Claude Code to Codex, Codex to Claude Code, or one Claude session to another), and answer one. Use when work needs another agent's attention ("ask Codex…", "tell Claude…", a request or hand-off between agents sharing a project folder), or when you receive a message headed "[agent message from …]" and want to reply in the same thread.
+description: Send a message straight into another coding agent's thread on this machine (Claude Code, Codex, or Gemini in the Antigravity app; also one Claude session to another), and answer one. Use when work needs another agent's attention ("ask Codex…", "tell Claude…", "vraag Gemini…", a request or hand-off between agents sharing a project folder), or when you receive a message headed "[agent message from …]" and want to reply in the same thread.
 ---
 
 # Agent messaging
 
-Claude Code and Codex often work in the same project folder at once. This skill delivers a message into the thread
-that is doing the work, not into a new session, so the receiver has its context and can reply in the same thread.
+Claude Code, Codex and Gemini (in Google's Antigravity app) often work in the same project folder at once. This skill
+delivers a message into the thread that is doing the work, not into a new session, so the receiver has its context and
+can reply in the same thread.
 
 Everything goes through one script (Python 3, stdlib only):
 
@@ -19,14 +20,14 @@ Everything goes through one script (Python 3, stdlib only):
 python ~/.agents/skills/agent-messaging/agent_msg.py list --cwd "C:\Projects\mnotGame"
 ```
 
-This lists the live Claude Code sessions and the user's recent Codex threads, with id, name and folder; Codex's
-sub-agent and review threads are left out. Without `--cwd` it lists every folder.
+This lists the live Claude Code sessions and the user's recent Codex threads and Gemini conversations, with id, name
+and folder; sub-agent and review threads are left out. Without `--cwd` it lists every folder.
 
 When you don't pass `--thread`, `send` picks the thread for the folder (`--cwd`, default the current one), or else for
 the nearest folder above it that has one, so a subfolder or a worktree inside the project (`.claude/worktrees/…`)
 finds the project's thread; never the home folder's or a drive's from below. It refuses when that is ambiguous: two
-live Claude sessions there, or two Codex threads both active in the last 3 hours. Then pass `--thread` with the id (a
-unique prefix works) or the exact thread name. When you reply, use the thread id from the message you got.
+live Claude sessions there, or two Codex threads or Gemini conversations both active in the last 3 hours. Then
+pass `--thread` with the id (a unique prefix works) or the exact thread name. When you reply, use the thread id from the message you got.
 
 ## 2. Send
 
@@ -34,6 +35,7 @@ unique prefix works) or the exact thread name. When you reply, use the thread id
 python ~/.agents/skills/agent-messaging/agent_msg.py send --to codex  --message "…"
 python ~/.agents/skills/agent-messaging/agent_msg.py send --to claude --thread f276f34c --message "…"
 python ~/.agents/skills/agent-messaging/agent_msg.py send --to codex  --message-file note.md   # or --message - (stdin)
+python ~/.agents/skills/agent-messaging/agent_msg.py send --to gemini --message "…"
 ```
 
 The script puts a header on top saying which agent and thread sent it, and from which folder. At the bottom it adds
@@ -52,6 +54,10 @@ the exact reply command, so the receiver can answer in your thread.
   - an idle session sees it with its user's next prompt.
 
   Between two Claude sessions the built-in SendMessage tool (with ListAgents) works too and wakes an idle session.
+- **To Gemini**, it drops the message in `~/.agents/inbox/gemini/<conversation id>/`. Hooks in
+  `~/.gemini/config/hooks.json` (PreInvocation, Stop) hand it to that conversation in the Antigravity app:
+  - a busy conversation sees it before its next model call, or before it ends its turn;
+  - an idle one sees it with its user's next prompt. Nothing wakes it, so tell your user when an answer is urgent.
 
 Every send is logged in `~/.agents/inbox/log.jsonl` (who to whom, size, not the text).
 
@@ -67,8 +73,10 @@ python ~/.agents/skills/agent-messaging/agent_msg.py send --to codex --await-rep
 It sends at once, then waits for the next message from the agent it wrote to (for Codex any of its threads) and
 prints it. The task ending wakes the session, even an idle one. If a hook showed the reply first (the session was
 busy), the wait just ends. Other agents' messages are left to the hooks. Codex needs none of this: a reply to an
-idle Codex thread starts its next turn. To wake on any message instead, start `agent_msg.py wait` in the
-background.
+idle Codex thread starts its next turn. Gemini can't wait this way: its hook brings the reply. From an idle Gemini
+conversation the answer comes only after its user's next prompt, so don't count on a quick one.
+
+To wake on any message instead, start `agent_msg.py wait` in the background.
 
 ### What came of it
 
@@ -81,6 +89,8 @@ when: taken in by a hook, `wait` or Codex's queue), **queued** (Codex hasn't sta
 **replied** to. `--all` shows every agent's.
 
 ### A new thread instead
+
+Codex and Claude Code only; the user starts a new Gemini conversation in Antigravity.
 
 When the work needs its own thread rather than the one already busy in that folder (a new project, a separate task),
 `start` makes one and gives it the message as its first prompt. No window comes up, and nothing gets clicked:
