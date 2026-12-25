@@ -22,8 +22,9 @@ works.
 - Gemini (Antigravity app) is in the bridge only, not in the watcher or tray. Its hooks were tested on
   2026-12-25 with app 44.9.1 on Windows: PreInvocation, PostInvocation and Stop all fire, a new
   `~/.gemini/config/hooks.json` works without a restart, and the hook must always print a JSON object
-  (`{}` for nothing). Waking an idle conversation would need the app's local token (`agentapi
-  send-message`); left out on purpose.
+  (`{}` for nothing). An idle conversation is woken through `agentapi send-message` with the app's
+  local token; the user approved that use on 2026-12-25. That token can also delete conversations, so
+  use it for nothing else and keep it out of output and logs.
 
 ## Ship
 

@@ -57,7 +57,8 @@ the exact reply command, so the receiver can answer in your thread.
 - **To Gemini**, it drops the message in `~/.agents/inbox/gemini/<conversation id>/`. Hooks in
   `~/.gemini/config/hooks.json` (PreInvocation, Stop) hand it to that conversation in the Antigravity app:
   - a busy conversation sees it before its next model call, or before it ends its turn;
-  - an idle one sees it with its user's next prompt. Nothing wakes it, so tell your user when an answer is urgent.
+  - an idle one is woken with the app's own `agentapi send-message`, and reads it at once. Only when the app isn't
+    running does the message wait for its user's next prompt; `send` says so.
 
 Every send is logged in `~/.agents/inbox/log.jsonl` (who to whom, size, not the text).
 
@@ -73,8 +74,8 @@ python ~/.agents/skills/agent-messaging/agent_msg.py send --to codex --await-rep
 It sends at once, then waits for the next message from the agent it wrote to (for Codex any of its threads) and
 prints it. The task ending wakes the session, even an idle one. If a hook showed the reply first (the session was
 busy), the wait just ends. Other agents' messages are left to the hooks. Codex needs none of this: a reply to an
-idle Codex thread starts its next turn. Gemini can't wait this way: its hook brings the reply. From an idle Gemini
-conversation the answer comes only after its user's next prompt, so don't count on a quick one.
+idle Codex thread starts its next turn. The same goes for Gemini: a reply
+wakes an idle conversation.
 
 To wake on any message instead, start `agent_msg.py wait` in the background.
 
@@ -135,6 +136,8 @@ request and can report back. `sent` lists it as "to new codex/claude".
   folders it touches, and what you'll do meanwhile.
 - **Point to shared notes.** If the project has a shared board (e.g. `.agents/board.md`), put the longer brief there
   and refer to it in the message.
+- **Don't keep it going for nothing.** A message can start a turn at the other side and costs its usage. Don't answer a
+  plain "done" or "thanks".
 - **One topic per message.** No secrets, tokens or passwords.
 - **Don't route around a refusal.** Never ask the other agent to do something your own permissions or your user
   refused.

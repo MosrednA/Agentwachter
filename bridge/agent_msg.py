@@ -16,7 +16,8 @@ desktop app take it in without raising its window (it only reads the queue for t
 To Claude: a JSON file in ~/.agents/inbox/claude/<session id>/; the Claude Code hooks (UserPromptSubmit, PostToolUse,
 Stop) pass it to that session on its next prompt or tool call. Every send is logged in ~/.agents/inbox/log.jsonl.
 To Gemini: a JSON file in ~/.agents/inbox/gemini/<conversation id>/; Antigravity's hooks (PreInvocation, Stop) pass it
-to that conversation before its next model call, or before it ends its turn. An idle one gets it with its next prompt.
+to that conversation before its next model call, or before it ends its turn. An idle one is woken with the app's own
+`agentapi send-message`; when the app isn't running, it gets the message with its next prompt.
 Without --thread, the thread is the one for the folder, or else for the nearest folder above it (a subfolder, a
 worktree inside the project).
 A new thread: for Codex, a private `codex app-server` creates and names it and the queue and wake link start it in the
@@ -231,9 +232,7 @@ def send(args):
         how = to_codex(target, {**msg, 'to': target}, args.settle)
     elif args.to == 'gemini':
         target = pick('gemini', gemini_threads(), args.thread, cwd)
-        drop('gemini', target['id'], {**msg, 'to': target})
-        how = 'busy: it reads it before its next model call' if target['status'] == 'busy' else \
-            'idle: it reads it with its next prompt'
+        how = to_gemini(target, {**msg, 'to': target}, args.settle)
     else:
         target = pick('claude', claude_sessions(), args.thread, cwd)
         drop('claude', target['id'], {**msg, 'to': target})
@@ -349,6 +348,49 @@ def to_codex(target, msg, settle):
 
 
 # ---------------------------------------------------------------------------------------------------- new threads
+
+def antigravity_server():
+    """The address and token of the running Antigravity app, from the file it keeps for local clients; None when it
+    isn't running. Only a file whose process is still the app's own server counts: an old one's port may be reused."""
+    out = subprocess.run(['tasklist', '/fo', 'csv', '/nh', '/fi', 'imagename eq language_server.exe'],
+                         capture_output=True, text=True, timeout=20).stdout
+    running = {int(pid) for pid in re.findall(r'^"language_server\.exe","(\d+)"', out, re.M)}
+    hubs = [h for h in map(load, (ANTIGRAVITY / 'daemon').glob('hub_*.json')) if h and h.get('pid') in running]
+    return {'ANTIGRAVITY_LS_ADDRESS': f'127.0.0.1:{hubs[0]["httpPort"]}',
+            'ANTIGRAVITY_CSRF_TOKEN': hubs[0]['csrfToken']} if hubs else None
+
+
+def gemini_wake(conversation):
+    """Start a turn in an idle conversation; the hook hands over the message itself. True when the app took it. The
+    token goes to the app's own command through its environment, and is never printed or logged."""
+    try:
+        server = antigravity_server()
+        return bool(server) and subprocess.run(
+            [str(ANTIGRAVITY / 'bin' / 'agentapi.bat'), 'send-message', '--title=Agent message', conversation,
+             'A message from another agent is waiting for you; the agent-messaging hook shows it in this turn.'],
+            env={**os.environ, **server}, capture_output=True, timeout=30).returncode == 0
+    except (OSError, KeyError, subprocess.TimeoutExpired):
+        return False
+
+
+def to_gemini(target, msg, settle):
+    """Drop the message for the hook. A busy conversation takes it in itself; one that is idle, or ends its turn before
+    the hook saw it, is woken."""
+    path = drop('gemini', target['id'], msg)
+    end = time.time() + settle
+    busy = target['status'] == 'busy'
+    while busy and time.time() < end:
+        time.sleep(1)
+        if not path.exists():
+            return 'delivered into its running turn'
+        busy = any(t['id'] == target['id'] and t['status'] == 'busy' for t in gemini_threads())
+    if busy:
+        return 'busy: it reads it before its next model call'
+    if not path.exists():
+        return 'delivered into its running turn'
+    return 'idle: woken' if gemini_wake(target['id']) else \
+        'idle, and Antigravity could not be reached to wake it: it reads it with its next prompt'
+
 
 def within(folder, roots):
     f = pathlib.Path(folder)
@@ -716,7 +758,7 @@ def is_reply(m, agent, thread, since):
     after it."""
     sender = m.get('from', {})
     return sender.get('agent') == agent and (agent == 'codex' or sender.get('thread') == thread) \
-        and stamp(m.get('sent')) >= since - 1
+        and stamp(m.get('sent')) > since      # whole seconds: the same one is the reply before this
 
 
 def await_reply(sender, agent, thread, since, hours):
@@ -724,8 +766,7 @@ def await_reply(sender, agent, thread, since, hours):
     exit wakes the session, even an idle one. A reply that a hook already showed the session (it was busy) just ends
     the wait. Other messages are left to the hooks."""
     if sender['agent'] == 'gemini':
-        print('Not waiting: only Claude can. Your hook hands you the reply before your next model call, or with your '
-              "user's next prompt.")
+        print('No need to wait in Gemini: a reply wakes an idle conversation, a busy one gets it from its hook.')
         return
     if sender['agent'] != 'claude':
         print('No need to wait in Codex: a reply to an idle thread starts its next turn, a busy one gets it from '
@@ -902,7 +943,7 @@ def main():
     p.add_argument('--to', choices=['codex', 'claude', 'gemini'], required=True)
     p.add_argument('--thread'); p.add_argument('--cwd')
     p.add_argument('--message'); p.add_argument('--message-file')
-    p.add_argument('--settle', type=float, default=20, help='seconds to watch a busy Codex thread pick it up')
+    p.add_argument('--settle', type=float, default=20, help='seconds to watch a busy Codex or Gemini thread pick it up')
     p.add_argument('--await-reply', action='store_true',
                    help='then wait for the reply (Claude: run it as a background task, its exit wakes the session)')
     p.add_argument('--hours', type=float, default=8, help='how long --await-reply waits')
